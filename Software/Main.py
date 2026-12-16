@@ -5,8 +5,9 @@ Run via 'exec(open('Main.py').read())' in the terminal.
 """
 
 import math
+import time
 from pynput import keyboard
-import me_gizmo
+import numpy as np
 
 
 def interrupt_thread(key, gizmo):
@@ -25,12 +26,16 @@ def detect_config(gizmo):
 
     gizmo - An instance of the 'me_gizmo' class
     """
+    tol = 0.02  # Mode detection tolerance
+    thermo_low = 0.015  # Thermocouple voltage minimum threshold
+    thermo_high = 0.2  # Thermocouple voltage maximum threshold
+    hbridge_divider = 0.7966  # 350 / (350 + 120 || 350))
+
     listener = keyboard.Listener(on_release=lambda key: interrupt_thread(key, gizmo))
     listener.start()
-    tol = 0.02  # Mode detection tolerance
-    thermo_thresh = 0.05  # Thermocouple voltage threshold
-    hbridge_divider = 0.7966  # 350 / (350 + 120 || 350))
-    gizmo.sw_set_config()
+
+    for i in range(4):
+        gizmo.sw_set_config(i + 1, None)  # reset switches
     gizmo.sw_set_ref(350)
 
     gizmo.is_detecting = True
@@ -44,29 +49,23 @@ def detect_config(gizmo):
             gizmo.adc_slopes[gizmo.adc_gain] * (val + gizmo.adc_offsets[gizmo.adc_gain])
             for val in value
         ]
-        wire_1 = [False, False, False, False]
-        wire_2 = [False, False, False, False]
+        three_wire = [False, False, False, False, False, False, False, False]
         for i in [6, 4, 2, 0]:
-            if math.isclose(value[i], gizmo.VREF, abs_tol=tol) or math.isclose(
-                value[i], 0, abs_tol=tol
-            ):
-                wire_1[i // 2] = True
-            if math.isclose(value[i + 1], gizmo.VREF, abs_tol=tol) or math.isclose(
-                value[i], 0, abs_tol=tol
-            ):
-                wire_2[i // 2] = True
-        print(wire_1)
-        print(wire_2)
+            if math.isclose(value[i + 1], gizmo.VREF, abs_tol=tol):
+                three_wire[7 - (i + i // 4)] = True
+            # if math.isclose(value[i], 0, abs_tol=tol): # Doesn't work without pull-up resistors
+            #     three_wire[6 - (i - i // 4)] = True
+        # print(three_wire)
 
-        gizmo.adc_scan_set_list(255)
         reference_resistance = 0
+        dac_enable = [0, 0, 0, 0]
         for i in [0, 2, 4, 6]:
             # Enable and measure along two channels at a time
-            if i % 4 == 0:
-                gizmo.sw_set_config(i // 2 + 1, 0)
-                gizmo.sw_set_config(i // 2 + 2, 0)
-                gizmo.sw_set_config(4 - i // 2, None)
-                gizmo.sw_set_config(3 - i // 2, None)
+            if i in [0, 4]:
+                gizmo.sw_set_config((i // 2) + 1, 0)
+                gizmo.sw_set_config((i // 2) + 2, 0)
+                gizmo.sw_set_config(4 - (i // 2), None)
+                gizmo.sw_set_config(3 - (i // 2), None)
 
                 # Scan channels
                 value = []
@@ -88,17 +87,14 @@ def detect_config(gizmo):
                     gizmo.VREF - value[0],
                     gizmo.VREF - value[1],
                 ]
-                # Prototype:
-                # value = [
-                #     value[7],
-                #     value[6],
-                #     value[5],
-                #     value[4],
-                #     value[3],
-                #     value[2],
-                #     value[1],
-                #     value[0],
-                # ]
+            # Thermocouple
+            # if (
+            #     abs(value[i] - value[i + 1]) > thermo_low
+            #     and abs(value[i] - value[i + 1]) < thermo_high
+            # ):
+            #     gizmo.operating_mode[i // 2] = 7
+            #     print("THERMOCOUPLE")
+            #     continue
 
             # Detect if channel is being used
             if math.isclose(value[i], gizmo.VREF, abs_tol=tol) or math.isclose(
@@ -120,11 +116,6 @@ def detect_config(gizmo):
             if previous_reference not in (reference_resistance, 0):
                 print("Error: Reference resistance mismatch")
 
-            # Thermocouple
-            if value[i] < thermo_thresh:
-                gizmo.operating_mode[i // 2] = 7
-                print("THERMOCOUPLE")
-
             # Full bridge config (mode 6)
             elif value[i] > gizmo.VREF * (tol + 1) and not math.isclose(
                 value[i], gizmo.VREF * 350 / (120 + 350), abs_tol=tol
@@ -136,7 +127,7 @@ def detect_config(gizmo):
             elif math.isclose(
                 value[i + 1], gizmo.VREF * (1 - hbridge_divider), abs_tol=tol
             ):
-                if wire_1[i // 2] and wire_2[i // 2] is True:
+                if three_wire[i] and three_wire[i + 1] is True:
                     gizmo.operating_mode[i // 2] = 5
                     print("HALF 3-WIRE")
                 else:
@@ -150,27 +141,27 @@ def detect_config(gizmo):
 
             # Quarter bridge config (modes 1&2)
             elif math.isclose(value[i + 1], gizmo.VREF / 2, abs_tol=tol):
-                if wire_1[i // 2] is True:
+                if three_wire[i] is True:
                     print("QUARTER 3-WIRE")
                     gizmo.operating_mode[i // 2] = 2
                 else:
                     print("QUARTER 2-WIRE")
                     gizmo.operating_mode[i // 2] = 1
-
+                dac_enable[i // 2] = 1
             else:
                 gizmo.operating_mode[i // 2] = 0
                 print("Error: Unable to detect configuration")
         gizmo.SWMODE = gizmo.operating_mode[0:]
-
-        # Pull-up ADC nodes
-        for i in [3, 4]:
-            gizmo.sw_set_config(i, None)
+        gizmo.dacA_set_ena(dac_enable[0])
+        gizmo.dacB_set_ena(dac_enable[1])
+        gizmo.dacC_set_ena(dac_enable[2])
+        gizmo.dacD_set_ena(dac_enable[3])
 
     # Update reference resistance and mode configuration for all channels
     gizmo.sw_set_ref(reference_resistance)
 
 
-def stream_channels(pts, fs, mode, RREF):
+def stream_channels(gizmo, pts, fs, mode, RREF):
     """
     Plots the differential voltages of ADC channels 0/1, 2/3, 4/5, and 6/7 with a
     given number of points and frequency. Data is converted using the
@@ -183,45 +174,60 @@ def stream_channels(pts, fs, mode, RREF):
         mode - list containing four integers corresponding to the modes of each channel
         RREF - Reference resistance (accepts either 120 or 350)
     """
-    gizmo = me_gizmo.me_gizmo()
-    x = linspace(0, (pts - 1) // fs, pts)
+    # gizmo.adc_set_gain(5)
+    gizmo.adc_set_osr(1)
+    # x = linspace(0, (pts - 1) // fs, pts)
+    x = zeros(pts)
     ch1 = zeros(pts)
     ch2 = zeros(pts)
     ch3 = zeros(pts)
     ch4 = zeros(pts)
-    gizmo.sw_set_ref(RREF)
-    for i in range(3):
-        gizmo.sw_set_config(i + 1, mode[i])
+    # gizmo.sw_set_ref(RREF)
+    # # for i in range(3):
+    # #     gizmo.sw_set_config(i + 1, mode[i])
     gizmo.adc_scan_set_list(255)
     gizmo.adc_stream_set_interval(1000 / fs)
     gizmo.adc_stream_start()
+    time_start = time.time_ns()
     for i in range(pts):
+        x[i] = (time.time_ns() - time_start) / 10**9
         line = gizmo.read()
         value = [int(val, 16) for val in line.strip().split(",")]
-        value = [val - 4294967296 if val > 2147483647 else val for val in value]
-        value = [
-            gizmo.adc_slopes[gizmo.adc_gain] * (val + gizmo.adc_offsets[gizmo.adc_gain])
-            for val in value
-        ]
-        ch1[i] = value[2] - value[3]
-        ch2[i] = value[0] - value[1]
-        ch3[i] = value[6] - value[7]
-        ch4[i] = value[4] - value[5]
-        # print([ch1, ch2, ch3, ch4])
-        plot(x[:i], [ch1[:i], ch2[:i], ch3[:i], ch4[:i]], ["b.", "r.", "bo", "ro"])
-        xlabel("Time (s)")
-        ylabel("Voltage (V)")
-        ylabel("", yaxis="right")
-        draw_now()
+        ch1[i] = value[7] - value[6]
+        ch2[i] = value[5] - value[4]
+        ch3[i] = value[3] - value[2]
+        ch4[i] = value[1] - value[0]
+        print(ch1)
+    ch = [ch1, ch2, ch3, ch4]
     gizmo.adc_stream_stop()
 
+    # Convert to voltage
+    for i in range(4):
+        ch[i] = [val - 4294967296 if val > 2147483647 else val for val in ch[i]]
+        ch[i] = [
+            gizmo.adc_slopes[gizmo.adc_gain] * (val + gizmo.adc_offsets[gizmo.adc_gain])
+            for val in ch[i]
+        ]
+    # Plot and save to file
+    # for i in range(pts):
+    #     # Ch1: blue dot, CH2: red dot, CH3: blue o, CH4: red o
+    #     plot(x[:i], [ch1[:i], ch2[:i], ch3[:i], ch4[:i]], ["b.", "r.", "bo", "ro"])
+    #     xlabel("Time (s)")
+    #     ylabel("Voltage (V)")
+    #     ylabel("", yaxis="right")
+    #     draw_now()
+    np.savetxt("time.csv", x, delimiter=",")
+    np.savetxt("ch1.csv", ch[0], delimiter=",")
+    np.savetxt("ch2.csv", ch[1], delimiter=",")
+    np.savetxt("ch3.csv", ch[2], delimiter=",")
+    np.savetxt("ch4.csv", ch[3], delimiter=",")
 
-g = me_gizmo.me_gizmo()
-g.start_ui_thread()
-detect_config(g)
-# stream_channels(
-#     int(input("Number of points: ")),
-#     int(input("Sampling frequency: ")),
-#     [1, 3, 4, 6],
-#     350,
-# )
+
+detect_config(gizmo)
+stream_channels(
+    gizmo,
+    int(input("Number of points: ")),
+    int(input("Sampling frequency: ")),
+    [1, 3, 4, 6],
+    350,
+)

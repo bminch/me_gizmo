@@ -76,7 +76,7 @@ class me_gizmo:
         self.MUX_VREF = 0xB8  # VIN+ = REFIN+/OUT, VIN- = AGND
         self.MUX_NEG_VREF = 0x8B  # VIN+ = AGND, VIN- = REFIN+/OUT
         self.MUX_DIFFAB = 0x13  # VIN+ = CH1/DACA, VIN- = CH3/DACB
-        self.MUX_DIFFCD = 0x57  # VIN+ = CH5/DACC, VIN- = CH7/DACD
+        self.MUX_DIFFCD = 0x46  # VIN+ = CH5/DACC, VIN- = CH7/DACD
         self.MUX_CH0_SE = 0x08  # VIN+ = CH0, VIN- = AGND
         self.MUX_CH1_SE = 0x18  # VIN+ = CH1/DACA, VIN- = AGND
         self.MUX_CH2_SE = 0x28  # VIN+ = CH2, VIN- = AGND
@@ -93,14 +93,33 @@ class me_gizmo:
         self.adc_gain = 1
 
         # Configurations:
-        # mode 0: All on (one Rref)
-        # mode 1: Quarter, 2-wire
-        # mode 2: Quarter, 3-wire
-        # mode 3: Half, adjacent branches
-        # mode 4: Half, opposite branches, 2-wire
-        # mode 5: Half, opposite branches, 3-wire
-        # mode 6: Full
-        # mode 7: Thermocouple
+        # Disabled: All off - LED off (default)
+        # mode 0: All on (one Rref) - LED off (only for testing purposes)
+        # mode 1: Quarter, 2-wire - blue
+        # mode 2: Quarter, 3-wire - cyan
+        # mode 3: Half, adjacent branches - red
+        # mode 4: Half, opposite branches, 2-wire - green
+        # mode 5: Half, opposite branches, 3-wire - yellow
+        # mode 6: Full - magenta
+        # mode 7: Thermocouple - white
+        self.MODE_UI = {
+            None: [],
+            0: [],
+            1: ["B"],
+            2: ["B", "G"],
+            3: ["R"],
+            4: ["G"],
+            5: ["G", "R"],
+            6: ["B", "R"],
+            7: ["B", "G", "R"],
+        }
+        self.RGB_LEDS = {
+            1: {"B": 28, "G": 29, "R": 27},
+            2: {"B": 26, "G": [39], "R": [38]},
+            3: {"B": [37], "G": [36], "R": [35]},
+            4: {"B": [33], "G": [32], "R": [34]},
+        }
+
         self.operating_mode = [
             0,
             0,
@@ -118,18 +137,18 @@ class me_gizmo:
         self.RREF = 350  # Reference resistance (ohms)
 
         #  Switch configuration ID numbers
-        #  Branches are numbered clockwise around bridge starting with the default branch for the given channel
+        #  Branches are numbered clockwise around bridge starting with the default branch for the given channel (branch 1)
         self.SWID_CH1 = {
             "2wire1": 8,
             "2wire2": 9,
-            "R=120": {"branch2": 15, "branch3": 9, "branch4": 28},
-            "R=350": {"branch2": 8, "branch3": 14, "branch4": 29},
+            "R=120": {"branch2": 7, "branch3": 1, "branch4": 28},
+            "R=350": {"branch2": 0, "branch3": 6, "branch4": 29},
         }
         self.SWID_CH2 = {
             "2wire1": 10,
             "2wire2": 11,
-            "R=120": {"branch2": 13, "branch3": 12, "branch4": 30},
-            "R=350": {"branch2": 10, "branch3": 11, "branch4": 31},
+            "R=120": {"branch2": 5, "branch3": 4, "branch4": 30},
+            "R=350": {"branch2": 2, "branch3": 3, "branch4": 31},
         }
         self.SWID_CH3 = {
             "2wire2": 12,
@@ -143,24 +162,8 @@ class me_gizmo:
             "R=120": {"branch4": 16, "branch3": 23, "branch2": 27},
             "R=350": {"branch4": 17, "branch3": 22, "branch2": 26},
         }
-        # Key for toggle_led_array method
-        self.SWID_LED = {
-            "LED": 11,
-            "CH1_R": 27,
-            "CH1_G": 29,
-            "CH1_B": 28,
-            "CH2_R": [38],
-            "CH2_G": [39],
-            "CH2_B": 26,
-            "CH3_R": [35],
-            "CH3_G": [36],
-            "CH3_B": [37],
-            "CH4_R": [34],
-            "CH4_G": [32],
-            "CH4_B": [33],
-        }
+        # Key for all leds - used by 'toggle_rgbled' method
         self.SWID = {
-            "LED": self.SWID_LED,
             "CH1": self.SWID_CH1,
             "CH2": self.SWID_CH2,
             "CH3": self.SWID_CH3,
@@ -192,7 +195,7 @@ class me_gizmo:
         #     "R=350": {"branch2": 6, "branch3": 7, "branch4": 19},
         # }
         # # Key for toggle_led_array method
-        # self.SWID_LED = {
+        # self.RGB_LEDS = {
         #     "MODENone": [],
         #     "MODE0": [],
         #     "MODE1": [36],
@@ -208,7 +211,7 @@ class me_gizmo:
         #     "CH4": [34, 35],
         # }
         # self.SWID = {
-        # "LED": self.SWID_LED,
+        # "LED": self.RGB_LEDS,
         # "CH1": self.SWID_CH1,
         # "CH2": self.SWID_CH2,
         # "CH3": self.SWID_CH3,
@@ -243,6 +246,7 @@ class me_gizmo:
             self.write("")
             self.adc_gain = self.adc_get_gain()
             self.read_calib_values()
+            self.start_ui_thread()
 
     def start_ui_thread(self):
         thread = threading.Thread(target=self.background_ui)
@@ -278,24 +282,30 @@ class me_gizmo:
         """
         if not self.connected:
             return
-        self.write(f"UI:LED {int(GPIO) & 0xFFFF:X}")
+        self.write(f"UI:LED {int(GPIO)}")
 
     def toggle_led_array(self, leds):
         """
+        Prototype method
+
         leds - list of LEDs to be toggled (See LEDs dictionary keys for inputs)
-        (int 0-7 for prototype)
+                (int 0-7)
+        """
+        _current_state = [i for i in self.SWSTATE]
+        _new_state = _current_state + [(4 + i) % 8 + 32 for i in leds]
+        self.sw_set_state([i for i in _new_state if _new_state.count(i) == 1])
+
+    def toggle_rgbled(self, channel, color):
+        """
+        channel - Accepts integers 1-4
+        color - "R", "G", or "B"
         """
         _sw_state = self.SWSTATE[0:]
-        for i in leds:
-            if isinstance(i, list):
-                _sw_state.append(i[0])
-            else:
-                self.toggle_led_gpio(i)
+        if isinstance(self.RGB_LEDS[channel][color], list):
+            _sw_state.append(self.RGB_LEDS[channel][color][0])
+        else:
+            self.toggle_led_gpio(self.RGB_LEDS[channel][color])
         self.sw_set_state([i for i in _sw_state if _sw_state.count(i) == 1])
-        # Prototype
-        # _current_state = [i for i in self.SWSTATE]
-        # _new_state = _current_state + [(4 + i) % 8 + 32 for i in leds]
-        # self.sw_set_state([i for i in _new_state if _new_state.count(i) == 1])
 
     def set_led(self, val):
         if not self.connected:
@@ -336,14 +346,21 @@ class me_gizmo:
         return int(self.read(), 16)
 
     def background_ui(self):
+        _led_state = [[], [], [], []]
         while True:
             for index, mode in enumerate(self.operating_mode):
-                self.sw_set_state(
-                    [i for i in self.SWSTATE if i < 32]
-                    + self.SWID["LED"][f"MODE{mode}"]
-                    + self.SWID["LED"][f"CH{index + 1}"],
-                )
-                time.sleep(2)
+                # prototype:
+                # self.sw_set_state(
+                #     [i for i in self.SWSTATE if i < 32]
+                #     + self.SWID["LED"][f"MODE{mode}"]
+                #     + self.SWID["LED"][f"CH{index + 1}"],
+                # )
+                _toggle_led = self.MODE_UI[mode] + _led_state[index]
+                for color in _toggle_led:
+                    if _toggle_led.count(color) == 1:
+                        self.toggle_rgbled(index + 1, color)
+                _led_state[index] = self.MODE_UI[mode]
+                time.sleep(0.05)
 
     #
     # ADC Methods
@@ -536,45 +553,45 @@ class me_gizmo:
     def dacA_set_value(self, value):
         if not self.connected:
             return
-        self.write(f"DAC:DACA:VALUE {int(value) & 0x0FFF:X}")
-
-    def dacA_get_value(self):
-        if not self.connected:
-            return
-        self.write("DAC:DACA:VALUE?")
-        return int(self.read(), 16)
-
-    def dacA_set_ena(self, value):
-        if not self.connected:
-            return
-        self.write(f"DAC:DACA:ENA {int(value) & 0xFF:X}")
-
-    def dacA_get_ena(self):
-        if not self.connected:
-            return
-        self.write("DAC:DACA:ENA?")
-        return int(self.read(), 16)
-
-    def dacB_set_value(self, value):
-        if not self.connected:
-            return
         self.write(f"DAC:DACB:VALUE {int(value) & 0x0FFF:X}")
 
-    def dacB_get_value(self):
+    def dacA_get_value(self):
         if not self.connected:
             return
         self.write("DAC:DACB:VALUE?")
         return int(self.read(), 16)
 
-    def dacB_set_ena(self, value):
+    def dacA_set_ena(self, value):
         if not self.connected:
             return
         self.write(f"DAC:DACB:ENA {int(value) & 0xFF:X}")
 
-    def dacB_get_ena(self):
+    def dacA_get_ena(self):
         if not self.connected:
             return
         self.write("DAC:DACB:ENA?")
+        return int(self.read(), 16)
+
+    def dacB_set_value(self, value):
+        if not self.connected:
+            return
+        self.write(f"DAC:DACA:VALUE {int(value) & 0x0FFF:X}")
+
+    def dacB_get_value(self):
+        if not self.connected:
+            return
+        self.write("DAC:DACA:VALUE?")
+        return int(self.read(), 16)
+
+    def dacB_set_ena(self, value):
+        if not self.connected:
+            return
+        self.write(f"DAC:DACA:ENA {int(value) & 0xFF:X}")
+
+    def dacB_get_ena(self):
+        if not self.connected:
+            return
+        self.write("DAC:DACA:ENA?")
         return int(self.read(), 16)
 
     def dacC_set_value(self, value):
@@ -832,11 +849,11 @@ class me_gizmo:
         """
         if ref > 235:
             self.RREF = 350
-            # print("Set reference to 350ohms")
+            print("Set reference to 350ohms")
 
         if ref <= 235:
             self.RREF = 120
-            # print("Set reference to 120ohms")
+            print("Set reference to 120ohms")
 
         # Update switch configurations to reflect change
         for i in range(3):
@@ -900,7 +917,7 @@ class me_gizmo:
                         self.SWID[f"CH{channel + 1}"][f"R={self.RREF}"]["branch2"],
                         self.SWID[f"CH{channel + 1}"][f"R={self.RREF}"]["branch3"],
                     ]
-                if i == 4:
+                if i == 4 or i == 7:
                     _update_config += [
                         self.SWID[f"CH{channel + 1}"]["2wire1"],
                         self.SWID[f"CH{channel + 1}"]["2wire2"],
@@ -912,7 +929,7 @@ class me_gizmo:
                         self.SWID[f"CH{channel + 1}"][f"R={self.RREF}"]["branch2"],
                         self.SWID[f"CH{channel + 1}"][f"R={self.RREF}"]["branch4"],
                     ]
-                if i == 6 or i == 7:
+                if i == 6:
                     _update_config += [
                         self.SWID[f"CH{channel + 1}"]["2wire1"],
                         self.SWID[f"CH{channel + 1}"]["2wire2"],
@@ -929,6 +946,32 @@ class me_gizmo:
         Returns a list of the last measurement modes for each channel
         """
         return self.SWMODE
+
+    #
+    # Temperature sensor methods
+    #
+    def read_temp(self, address=0):
+        """
+        Send a read command to temperature sensor.
+
+        Returns in hex according to address provided.
+        (e.g. Device_ID: 12)
+        """
+        if not self.connected:
+            return
+        else:
+            self.write(f"TEMP {address}")
+            return self.read().split("\r")[0]
+
+    def get_temp(self):
+        """
+        Requests one temperature reading from temperature sensor and
+        returns a decimal value.
+        """
+        _reading = int(self.read_temp(), 16)
+        if len(bin(_reading)) == 18:
+            return ((_reading >> 2) - 2**14) / 2**5  # Convert from two's complement
+        return (_reading >> 2) / 2**5
 
     #
     # EEPROM methods
